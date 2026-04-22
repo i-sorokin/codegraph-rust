@@ -263,6 +263,7 @@ Config inputs:
 Config inputs:
 
 - `ANTHROPIC_API_KEY` (or `llm.anthropic_api_key`)
+- `ANTHROPIC_BASE_URL` (or `llm.anthropic_base_url`)
 - `llm.model`
 
 ### `llm.provider = "openai-compatible"`

@@ -78,6 +78,10 @@ ollama_url = "http://localhost:11434"
 # Can also be set via ANTHROPIC_API_KEY environment variable
 # anthropic_api_key = "sk-ant-..."
 
+# Anthropic base URL (only used if provider is "anthropic")
+# Default: "https://api.anthropic.com/v1"
+# anthropic_base_url = "https://api.anthropic.com/v1"
+
 # OpenAI API key (only used if provider is "openai" or some "openai-compatible" endpoints)
 # Can also be set via OPENAI_API_KEY environment variable
 # openai_api_key = "sk-..."

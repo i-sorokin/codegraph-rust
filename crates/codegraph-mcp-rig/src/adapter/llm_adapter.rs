@@ -128,7 +128,20 @@ impl RigLLMAdapter {
     /// Create Anthropic client from environment
     #[cfg(feature = "anthropic")]
     pub fn anthropic_client() -> rig::providers::anthropic::Client {
-        rig::providers::anthropic::Client::from_env()
+        let api_key = env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+        
+        if let Ok(base_url) = env::var("ANTHROPIC_BASE_URL") {
+            let clean_base = base_url.trim_end_matches('/');
+            let rig_url = clean_base.strip_suffix("/v1").unwrap_or(clean_base);
+
+            rig::providers::anthropic::Client::builder()
+                .api_key(&api_key)
+                .base_url(rig_url)
+                .build()
+                .expect("Failed to build Anthropic client with custom URL")
+        } else {
+            rig::providers::anthropic::Client::from_env()
+        }
     }
 
     /// Create Ollama client from environment

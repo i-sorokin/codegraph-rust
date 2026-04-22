@@ -784,10 +784,10 @@ DEFINE ANALYZER code_analyzer TOKENIZERS BLANK,CLASS FILTERS LOWERCASE,SNOWBALL(
 -- TABLE: chunks
 -- ------------------------------
 
-DEFINE TABLE chunks TYPE NORMAL SCHEMAFULL COMMENT 'Chunked embeddings for long nodes (tokenizer-aware chunking)' PERMISSIONS FULL;
+DEFINE TABLE chunks TYPE NORMAL SCHEMALESS COMMENT 'Chunked embeddings for long nodes (tokenizer-aware chunking)' PERMISSIONS FULL;
 
 DEFINE FIELD chunk_index ON chunks TYPE int PERMISSIONS FULL;
-DEFINE FIELD created_at ON chunks TYPE datetime DEFAULT time::now() READONLY PERMISSIONS FULL;
+DEFINE FIELD created_at ON chunks TYPE any DEFAULT time::now() PERMISSIONS FULL;
 DEFINE FIELD embedding_384 ON chunks TYPE option<array<float>> ASSERT $value = NONE OR array::len($value) = 384 PERMISSIONS FULL;
 DEFINE FIELD embedding_384[*] ON chunks TYPE float PERMISSIONS FULL;
 DEFINE FIELD embedding_768 ON chunks TYPE option<array<float>> ASSERT $value = NONE OR array::len($value) = 768 PERMISSIONS FULL;
@@ -810,7 +810,7 @@ DEFINE FIELD embedding_model ON chunks TYPE option<string> PERMISSIONS FULL;
 DEFINE FIELD parent_node ON chunks TYPE record<nodes> PERMISSIONS FULL;
 DEFINE FIELD project_id ON chunks TYPE string PERMISSIONS FULL;
 DEFINE FIELD text ON chunks TYPE string PERMISSIONS FULL;
-DEFINE FIELD updated_at ON chunks TYPE datetime VALUE time::now() PERMISSIONS FULL;
+DEFINE FIELD updated_at ON chunks TYPE any DEFAULT time::now() PERMISSIONS FULL;
 
 DEFINE INDEX idx_chunks_embedding_384 ON chunks FIELDS embedding_384 HNSW DIMENSION 384 DIST COSINE TYPE F32 EFC 150 M 12 CONCURRENTLY;
 DEFINE INDEX idx_chunks_embedding_768 ON chunks FIELDS embedding_768 HNSW DIMENSION 768 DIST COSINE TYPE F32 EFC 150 M 12 CONCURRENTLY;
@@ -830,12 +830,12 @@ DEFINE INDEX idx_chunks_project ON chunks FIELDS project_id CONCURRENTLY;
 -- TABLE: edges
 -- ------------------------------
 
-DEFINE TABLE edges TYPE NORMAL SCHEMAFULL COMMENT 'Code relationships (Calls, Imports, Uses, Extends, Implements, References)' PERMISSIONS FULL;
+DEFINE TABLE edges TYPE NORMAL SCHEMALESS COMMENT 'Code relationships (Calls, Imports, Uses, Extends, Implements, References)' PERMISSIONS FULL;
 
-DEFINE FIELD created_at ON edges TYPE datetime DEFAULT time::now() READONLY PERMISSIONS FULL;
+DEFINE FIELD created_at ON edges TYPE any DEFAULT time::now() PERMISSIONS FULL;
 DEFINE FIELD edge_type ON edges TYPE string PERMISSIONS FULL;
 DEFINE FIELD from ON edges TYPE record<nodes> PERMISSIONS FULL;
-DEFINE FIELD metadata ON edges FLEXIBLE TYPE option<object> PERMISSIONS FULL;
+DEFINE FIELD metadata ON edges FLEXIBLE TYPE any PERMISSIONS FULL;
 DEFINE FIELD to ON edges TYPE record<nodes> PERMISSIONS FULL;
 DEFINE FIELD weight ON edges TYPE float DEFAULT 1f ASSERT $value > 0f PERMISSIONS FULL;
 DEFINE FIELD project_id ON edges TYPE option<string> PERMISSIONS FULL;
@@ -853,7 +853,7 @@ DEFINE INDEX idx_edges_project_type ON edges FIELDS project_id, edge_type CONCUR
 -- TABLE: file_metadata
 -- ------------------------------
 
-DEFINE TABLE file_metadata TYPE NORMAL SCHEMAFULL COMMENT 'Tracks file state for incremental indexing and change detection' PERMISSIONS FULL;
+DEFINE TABLE file_metadata TYPE NORMAL SCHEMALESS COMMENT 'Tracks file state for incremental indexing and change detection' PERMISSIONS FULL;
 
 DEFINE FIELD content_hash ON file_metadata TYPE string PERMISSIONS FULL;
 DEFINE FIELD created_at ON file_metadata TYPE datetime DEFAULT time::now() READONLY PERMISSIONS FULL;
@@ -893,12 +893,12 @@ DEFINE INDEX idx_metadata_key ON metadata FIELDS key UNIQUE CONCURRENTLY;
 -- TABLE: nodes
 -- ------------------------------
 
-DEFINE TABLE nodes TYPE NORMAL SCHEMAFULL COMMENT 'Code entities from AST parsing with semantic embeddings' PERMISSIONS FULL;
+DEFINE TABLE nodes TYPE NORMAL SCHEMALESS COMMENT 'Code entities from AST parsing with semantic embeddings' PERMISSIONS FULL;
 
 DEFINE FIELD chunk_count ON nodes TYPE option<int> PERMISSIONS FULL;
 DEFINE FIELD complexity ON nodes TYPE option<float> PERMISSIONS FULL;
 DEFINE FIELD content ON nodes TYPE option<string> PERMISSIONS FULL;
-DEFINE FIELD created_at ON nodes TYPE datetime DEFAULT time::now() READONLY PERMISSIONS FULL;
+DEFINE FIELD created_at ON nodes TYPE any DEFAULT time::now() PERMISSIONS FULL;
 DEFINE FIELD embedding_384 ON nodes TYPE option<array<float>> ASSERT $value = NONE OR array::len($value) = 384 PERMISSIONS FULL;
 DEFINE FIELD embedding_384[*] ON nodes TYPE float PERMISSIONS FULL;
 DEFINE FIELD embedding_768 ON nodes TYPE option<array<float>> ASSERT $value = NONE OR array::len($value) = 768 PERMISSIONS FULL;
@@ -921,14 +921,14 @@ DEFINE FIELD embedding_model ON nodes TYPE option<string> DEFAULT 'jina-embeddin
 DEFINE FIELD end_line ON nodes TYPE option<int> PERMISSIONS FULL;
 DEFINE FIELD file_path ON nodes TYPE option<string> PERMISSIONS FULL;
 DEFINE FIELD language ON nodes TYPE option<string> PERMISSIONS FULL;
-DEFINE FIELD metadata ON nodes FLEXIBLE TYPE option<object> PERMISSIONS FULL;
+DEFINE FIELD metadata ON nodes FLEXIBLE TYPE any PERMISSIONS FULL;
 DEFINE FIELD name ON nodes TYPE string PERMISSIONS FULL;
 DEFINE FIELD node_type ON nodes TYPE option<string> PERMISSIONS FULL;
 DEFINE FIELD organization_id ON nodes TYPE option<string> PERMISSIONS FULL;
 DEFINE FIELD project_id ON nodes TYPE option<string> PERMISSIONS FULL;
 DEFINE FIELD repository_url ON nodes TYPE option<string> PERMISSIONS FULL;
 DEFINE FIELD start_line ON nodes TYPE option<int> PERMISSIONS FULL;
-DEFINE FIELD updated_at ON nodes TYPE datetime VALUE time::now() PERMISSIONS FULL;
+DEFINE FIELD updated_at ON nodes TYPE any DEFAULT time::now() PERMISSIONS FULL;
 
 DEFINE INDEX idx_nodes_content_search ON nodes FIELDS content SEARCH ANALYZER code_analyzer BM25(1.2,0.75) DOC_IDS_ORDER 100 DOC_LENGTHS_ORDER 100 POSTINGS_ORDER 100 TERMS_ORDER 100 DOC_IDS_CACHE 100 DOC_LENGTHS_CACHE 100 POSTINGS_CACHE 100 TERMS_CACHE 100 CONCURRENTLY;
 DEFINE INDEX idx_nodes_embedding_384 ON nodes FIELDS embedding_384 HNSW DIMENSION 384 DIST COSINE TYPE F32 EFC 150 M 12 CONCURRENTLY;
@@ -997,7 +997,7 @@ DEFINE INDEX idx_schema_version ON schema_versions FIELDS version UNIQUE CONCURR
 -- TABLE: symbol_embeddings
 -- ------------------------------
 
-DEFINE TABLE symbol_embeddings TYPE NORMAL SCHEMAFULL COMMENT 'Cached embeddings for normalized symbols used during edge resolution' PERMISSIONS FULL;
+DEFINE TABLE symbol_embeddings TYPE NORMAL SCHEMALESS COMMENT 'Cached embeddings for normalized symbols used during edge resolution' PERMISSIONS FULL;
 
 DEFINE FIELD access_count ON symbol_embeddings TYPE int DEFAULT 0 PERMISSIONS FULL;
 DEFINE FIELD embedding_384 ON symbol_embeddings TYPE option<array<float>> ASSERT $value = NONE OR array::len($value) = 384 PERMISSIONS FULL;
@@ -1019,8 +1019,8 @@ DEFINE FIELD embedding_3584[*] ON symbol_embeddings TYPE float PERMISSIONS FULL;
 DEFINE FIELD embedding_4096 ON symbol_embeddings TYPE option<array<float>> ASSERT $value = NONE OR array::len($value) = 4096 PERMISSIONS FULL;
 DEFINE FIELD embedding_4096[*] ON symbol_embeddings TYPE float PERMISSIONS FULL;
 DEFINE FIELD embedding_model ON symbol_embeddings TYPE string DEFAULT 'jina-embeddings-v4' PERMISSIONS FULL;
-DEFINE FIELD last_computed_at ON symbol_embeddings TYPE datetime DEFAULT time::now() READONLY PERMISSIONS FULL;
-DEFINE FIELD metadata ON symbol_embeddings FLEXIBLE TYPE option<object> PERMISSIONS FULL;
+DEFINE FIELD last_computed_at ON symbol_embeddings TYPE any DEFAULT time::now() PERMISSIONS FULL;
+DEFINE FIELD metadata ON symbol_embeddings FLEXIBLE TYPE any PERMISSIONS FULL;
 DEFINE FIELD node_id ON symbol_embeddings TYPE option<record<nodes>> PERMISSIONS FULL;
 DEFINE FIELD normalized_symbol ON symbol_embeddings TYPE string PERMISSIONS FULL;
 DEFINE FIELD organization_id ON symbol_embeddings TYPE option<string> PERMISSIONS FULL;

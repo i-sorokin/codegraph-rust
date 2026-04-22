@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com/v1";
+pub const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com/v1";
 const DEFAULT_MODEL: &str = "claude-3-5-sonnet-20241022";
 const API_VERSION: &str = "2023-06-01";
 const STRUCTURED_OUTPUTS_BETA: &str = "structured-outputs-2025-11-13";
@@ -15,6 +15,8 @@ const STRUCTURED_OUTPUTS_BETA: &str = "structured-outputs-2025-11-13";
 pub struct AnthropicConfig {
     /// API key for Anthropic
     pub api_key: String,
+    /// API base for Anthropic
+    pub api_base: String,
     /// Model to use (e.g., "claude-3-5-sonnet-20241022")
     pub model: String,
     /// Maximum context window
@@ -29,6 +31,8 @@ impl Default for AnthropicConfig {
     fn default() -> Self {
         Self {
             api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+            api_base: std::env::var("ANTHROPIC_BASE_URL")
+                .unwrap_or_else(|_| ANTHROPIC_API_BASE.to_string()),
             model: DEFAULT_MODEL.to_string(),
             context_window: 200_000,
             timeout_secs: 120,
@@ -198,7 +202,7 @@ impl AnthropicProvider {
 
         let mut request_builder = self
             .client
-            .post(format!("{}/messages", ANTHROPIC_API_BASE))
+            .post(format!("{}/messages", &self.config.api_base))
             .header("x-api-key", &self.config.api_key)
             .header("anthropic-version", API_VERSION)
             .header("content-type", "application/json");

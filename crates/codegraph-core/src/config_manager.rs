@@ -162,6 +162,10 @@ pub struct LLMConfig {
     #[serde(default)]
     pub anthropic_api_key: Option<String>,
 
+    /// Anthropic base URL (for custom endpoints)
+    #[serde(default)]
+    pub anthropic_base_url: Option<String>,
+
     /// OpenAI API key
     #[serde(default)]
     pub openai_api_key: Option<String>,
@@ -227,6 +231,7 @@ impl Default for LLMConfig {
             ollama_url: default_ollama_url(),
             openai_compatible_url: None,
             anthropic_api_key: None,
+            anthropic_base_url: None,
             openai_api_key: None,
             xai_api_key: None,
             xai_base_url: default_xai_base_url(),
@@ -621,6 +626,18 @@ impl ConfigManager {
             }
         );
 
+        if let Some(key) = &config.llm.anthropic_api_key {
+            std::env::set_var("ANTHROPIC_API_KEY", key);
+        }
+        if let Some(url) = &config.llm.anthropic_base_url {
+            std::env::set_var("ANTHROPIC_BASE_URL", url);
+        }
+        std::env::set_var("CODEGRAPH_LLM_PROVIDER", &config.llm.provider);
+        if let Some(model) = &config.llm.model {
+            std::env::set_var("CODEGRAPH_LLM_MODEL", model);
+        }
+        std::env::set_var("CODEGRAPH_CONTEXT_WINDOW", config.llm.context_window.to_string());
+        
         Ok(Self {
             config,
             config_path,

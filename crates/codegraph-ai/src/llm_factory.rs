@@ -153,8 +153,15 @@ impl LLMProviderFactory {
                 )
             })?;
 
+        let api_base = config
+            .anthropic_base_url 
+            .clone()
+            .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+            .unwrap_or_else(|| crate::anthropic_provider::ANTHROPIC_API_BASE.to_string());
+
         let anthropic_config = AnthropicConfig {
             api_key,
+            api_base,
             model: config.model.clone().unwrap_or_else(|| "claude".to_string()),
             context_window: config.context_window,
             timeout_secs: config.timeout_secs,
