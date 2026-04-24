@@ -173,8 +173,16 @@ pub fn build_chunk_plan_with_sources(
         } else {
             vec![sanitized.clone()]
         };
+        let header = node.format_header();
+        let header_tokens = count_tokens(&tokenizer, &header);
+        // Ensure we have a reasonable budget for the actual content after header injection
+        let chunk_budget = config
+            .max_tokens_per_text
+            .saturating_sub(header_tokens + 2) // +2 for space and breathing room
+            .max(config.max_tokens_per_text / 2);
+
         let chunker = SemanticChunker::new(
-            config.max_tokens_per_text,
+            chunk_budget,
             Box::new({
                 let tok = tokenizer.clone();
                 move |s: &str| count_tokens(&tok, s)
@@ -195,16 +203,19 @@ pub fn build_chunk_plan_with_sources(
                 if config.overlap_tokens > 0 {
                     // Prepend overlap tail if within budget
                     let candidate = format!("{}{}", tail, text);
-                    if count_tokens(&tokenizer, &candidate) <= config.max_tokens_per_text {
+                    if count_tokens(&tokenizer, &candidate) <= chunk_budget {
                         text = candidate;
                     }
                 }
             }
 
-            let tokens = count_tokens(&tokenizer, &text);
+            // INJECT CONTEXT: Prepend the global node header to every chunk
+            let final_text = format!("{} {}", header, text);
+            let total_tokens = count_tokens(&tokenizer, &final_text);
+
             all_chunks.push(TextChunk {
-                text: text.clone(),
-                tokens,
+                text: final_text,
+                tokens: total_tokens,
             });
             all_metas.push(ChunkMeta {
                 node_index: node_idx,

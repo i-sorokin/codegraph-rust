@@ -975,7 +975,7 @@ impl TreeSitterParser {
 
         for (full_path, name, depth) in dirs {
             let location = Location {
-                file_path: file_path.to_string(),
+                file_path: full_path.clone(),
                 line: 0,
                 column: 0,
                 end_line: None,

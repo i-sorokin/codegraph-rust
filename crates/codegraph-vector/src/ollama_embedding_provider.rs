@@ -225,61 +225,12 @@ impl OllamaEmbeddingProvider {
     }
 
     fn prepare_text(&self, node: &CodeNode) -> Vec<String> {
-        let formatted = Self::format_node_text(node);
-
-        // Use tokenizer to accurately check if chunking is needed
-        let token_count = self
-            .tokenizer
-            .encode(formatted.as_str(), false)
-            .map(|enc| enc.len())
-            .unwrap_or_else(|_| (formatted.len() + 3) / 4); // Fallback to char approximation
-
-        if token_count <= self.config.max_tokens_per_text {
-            // Fast path: Node is under token limit - no chunking needed (99% of nodes!)
-            return vec![formatted];
-        }
-
-        // Slow path: Node exceeds token limit - use semantic chunking
-        debug!(
-            "Node '{}' has {} tokens (limit: {}), chunking required",
-            node.name, token_count, self.config.max_tokens_per_text
-        );
-
         let plan = self.build_plan_for_nodes(std::slice::from_ref(node));
-        if plan.chunks.is_empty() {
-            return vec![formatted];
-        }
-
-        let texts: Vec<String> = plan.chunks.into_iter().map(|chunk| chunk.text).collect();
-
-        debug!(
-            "Chunked large node '{}' into {} chunks (was {} tokens)",
-            node.name,
-            texts.len(),
-            token_count
-        );
-
-        texts
+        plan.chunks.into_iter().map(|c| c.text).collect()
     }
 
-    fn format_node_text(node: &CodeNode) -> String {
-        let mut header = format!(
-            "{} {} {}",
-            node.language
-                .as_ref()
-                .map_or("unknown".to_string(), |l| format!("{:?}", l)),
-            node.node_type
-                .as_ref()
-                .map_or("unknown".to_string(), |t| format!("{:?}", t)),
-            node.name.as_str()
-        );
-
-        if let Some(content) = &node.content {
-            header.push(' ');
-            header.push_str(content);
-        }
-
-        header
+    pub fn format_node_text(node: &CodeNode) -> String {
+        node.format_header()
     }
 
     async fn call_embed_endpoint(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -545,8 +496,8 @@ mod tests {
 impl EmbeddingProvider for OllamaEmbeddingProvider {
     /// Generate embedding for a single code node
     async fn generate_embedding(&self, node: &CodeNode) -> Result<Vec<f32>> {
-        let formatted = Self::format_node_text(node);
-        self.generate_single_embedding(&formatted).await
+        let embs = self.generate_embeddings(std::slice::from_ref(node)).await?;
+        Ok(embs.into_iter().next().unwrap_or_default())
     }
 
     /// Generate embeddings for multiple code nodes with batch optimization and chunking

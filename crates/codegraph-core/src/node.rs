@@ -89,4 +89,20 @@ impl CodeNode {
         };
         CodeNode::new("test", None, None, location)
     }
+
+    /// Formats a semantic header for the node including its path, language, type, and name.
+    /// This header is used to provide context for AI embeddings and database storage.
+    pub fn format_header(&self) -> String {
+        format!(
+            "File: {}, Lang: {}, Type: {}, Name: {}",
+            self.location.file_path,
+            self.language
+                .as_ref()
+                .map_or("unknown".to_string(), |l| format!("{:?}", l)),
+            self.node_type
+                .as_ref()
+                .map_or("unknown".to_string(), |t| format!("{:?}", t)),
+            self.name
+        )
+    }
 }
