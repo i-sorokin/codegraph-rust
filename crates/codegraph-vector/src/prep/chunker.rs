@@ -135,119 +135,129 @@ pub fn build_chunk_plan_with_sources(
     tokenizer: Arc<Tokenizer>,
     config: ChunkerConfig,
 ) -> ChunkPlan {
+    use rayon::prelude::*;
     let start_total = Instant::now();
-    let _ = config.max_texts_per_request;
-    let _ = config.cache_capacity;
+
+    // REVOLUTIONARY: Parallel chunking using Rayon to utilize all M4 Max cores
+    let results: Vec<(Vec<TextChunk>, Vec<ChunkMeta>)> = nodes
+        .par_iter()
+        .enumerate()
+        .map(|(node_idx, node)| {
+            let mut node_chunks = Vec::new();
+            let mut node_metas = Vec::new();
+
+            let base_text = if let (Some(span), Some(source)) = (
+                node.span.as_ref(),
+                file_sources.get(&node.location.file_path),
+            ) {
+                let start = span.start_byte as usize;
+                let end = span.end_byte as usize;
+                if start < end && end <= source.len() {
+                    source[start..end].to_string()
+                } else {
+                    sanitize(node, config.sanitize_mode)
+                }
+            } else if let Some(content) = node.content.as_ref() {
+                content.to_string()
+            } else {
+                sanitize(node, config.sanitize_mode)
+            };
+
+            let sanitized = match config.smart_split {
+                true => super_sanitize(&base_text),
+                false => sanitize(node, config.sanitize_mode),
+            };
+
+            let segments: Vec<String> = if config.smart_split {
+                smart_split(&sanitized)
+            } else {
+                vec![sanitized.clone()]
+            };
+
+            let header = node.format_header();
+            let header_tokens = count_tokens(&tokenizer, &header);
+            // Ensure we have a reasonable budget for the actual content after header injection
+            let chunk_budget = config
+                .max_tokens_per_text
+                .saturating_sub(header_tokens + 2) // +2 for space and breathing room
+                .max(config.max_tokens_per_text / 2);
+
+            let chunker = SemanticChunker::new(
+                chunk_budget,
+                Box::new({
+                    let tok = tokenizer.clone();
+                    move |s: &str| count_tokens(&tok, s)
+                }),
+            );
+
+            let mut raw_chunks = Vec::new();
+            for segment in segments {
+                raw_chunks.extend(chunker.chunk(&segment));
+            }
+
+            let mut overlap_tail: Option<String> = None;
+            let mut chunk_idx = 0;
+
+            for chunk_text in raw_chunks {
+                let mut text = chunk_text;
+
+                if let Some(tail) = &overlap_tail {
+                    if config.overlap_tokens > 0 {
+                        // Prepend overlap tail if within budget
+                        let candidate = format!("{}{}", tail, text);
+                        if count_tokens(&tokenizer, &candidate) <= chunk_budget {
+                            text = candidate;
+                        }
+                    }
+                }
+
+                // INJECT CONTEXT: Prepend the global node header to every chunk
+                let final_text = format!("{} {}", header, text);
+                let total_tokens = count_tokens(&tokenizer, &final_text);
+
+                node_chunks.push(TextChunk {
+                    text: final_text,
+                    tokens: total_tokens,
+                });
+                node_metas.push(ChunkMeta {
+                    node_index: node_idx,
+                    chunk_index: chunk_idx,
+                    language: node.language.clone(),
+                    file_path: node.location.file_path.clone(),
+                    node_name: node.name.to_string(),
+                });
+
+                chunk_idx += 1;
+
+                // Capture tail for next chunk (approximate overlap using chars, UTF-8 safe)
+                if config.overlap_tokens > 0 {
+                    let approx_chars = config.overlap_tokens * 4;
+                    overlap_tail = Some(take_tail_utf8(&text, approx_chars));
+                }
+            }
+
+            (node_chunks, node_metas)
+        })
+        .collect();
 
     // Upper bound estimate: assume ~2 chunks per node as a guard
     let estimate = nodes.len().saturating_mul(2).max(16);
     let mut all_chunks = Vec::with_capacity(estimate);
     let mut all_metas = Vec::with_capacity(estimate);
-    let mut stats = ChunkStats::empty();
-    stats.total_nodes = nodes.len();
-
-    for (node_idx, node) in nodes.iter().enumerate() {
-        let base_text = if let (Some(span), Some(source)) = (
-            node.span.as_ref(),
-            file_sources.get(&node.location.file_path),
-        ) {
-            let start = span.start_byte as usize;
-            let end = span.end_byte as usize;
-            if start < end && end <= source.len() {
-                source[start..end].to_string()
-            } else {
-                sanitize(node, config.sanitize_mode)
-            }
-        } else if let Some(content) = node.content.as_ref() {
-            content.to_string()
-        } else {
-            sanitize(node, config.sanitize_mode)
-        };
-
-        let sanitized = match config.smart_split {
-            true => super_sanitize(&base_text),
-            false => sanitize(node, config.sanitize_mode),
-        };
-        let segments: Vec<String> = if config.smart_split {
-            smart_split(&sanitized)
-        } else {
-            vec![sanitized.clone()]
-        };
-        let header = node.format_header();
-        let header_tokens = count_tokens(&tokenizer, &header);
-        // Ensure we have a reasonable budget for the actual content after header injection
-        let chunk_budget = config
-            .max_tokens_per_text
-            .saturating_sub(header_tokens + 2) // +2 for space and breathing room
-            .max(config.max_tokens_per_text / 2);
-
-        let chunker = SemanticChunker::new(
-            chunk_budget,
-            Box::new({
-                let tok = tokenizer.clone();
-                move |s: &str| count_tokens(&tok, s)
-            }),
-        );
-
-        let mut raw_chunks = Vec::new();
-        for segment in segments {
-            raw_chunks.extend(chunker.chunk(&segment));
-        }
-        let mut overlap_tail: Option<String> = None;
-        let mut chunk_idx = 0;
-
-        for chunk_text in raw_chunks {
-            let mut text = chunk_text;
-
-            if let Some(tail) = &overlap_tail {
-                if config.overlap_tokens > 0 {
-                    // Prepend overlap tail if within budget
-                    let candidate = format!("{}{}", tail, text);
-                    if count_tokens(&tokenizer, &candidate) <= chunk_budget {
-                        text = candidate;
-                    }
-                }
-            }
-
-            // INJECT CONTEXT: Prepend the global node header to every chunk
-            let final_text = format!("{} {}", header, text);
-            let total_tokens = count_tokens(&tokenizer, &final_text);
-
-            all_chunks.push(TextChunk {
-                text: final_text,
-                tokens: total_tokens,
-            });
-            all_metas.push(ChunkMeta {
-                node_index: node_idx,
-                chunk_index: chunk_idx,
-                language: node.language.clone(),
-                file_path: node.location.file_path.clone(),
-                node_name: node.name.to_string(),
-            });
-
-            chunk_idx += 1;
-
-            // Capture tail for next chunk (approximate overlap using chars, UTF-8 safe)
-            if config.overlap_tokens > 0 {
-                let approx_chars = config.overlap_tokens * 4;
-                overlap_tail = Some(take_tail_utf8(&text, approx_chars));
-            }
-        }
-
-        stats.chunk_ms += 0; // semchunk internally does the work; keep zeroed to avoid misleading metrics
+    for (chunks, metas) in results {
+        all_chunks.extend(chunks);
+        all_metas.extend(metas);
     }
 
+    let mut stats = ChunkStats::empty(); // semchunk internally does the work; keep zeroed to avoid misleading metrics
+    stats.total_nodes = nodes.len();
     stats.total_chunks = all_chunks.len();
 
     tracing::debug!(
-        "Chunk plan built in {:?}: {} nodes -> {} chunks (sanitize {}ms, chunk {}ms, cache hit {} / miss {})",
+        "Chunk plan built in {:?}: {} nodes -> {} chunks",
         start_total.elapsed(),
         stats.total_nodes,
-        stats.total_chunks,
-        stats.sanitize_ms,
-        stats.chunk_ms,
-        stats.cache_hits,
-        stats.cache_misses
+        stats.total_chunks
     );
 
     ChunkPlan {

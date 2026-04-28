@@ -44,8 +44,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use url::Url;
 use walkdir::WalkDir;
+use dashmap::DashMap;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::collections::HashMap;
@@ -228,6 +230,13 @@ pub struct ProjectIndexer {
     project_root: PathBuf,
     #[cfg(feature = "embeddings")]
     embedder: codegraph_vector::EmbeddingGenerator,
+    #[cfg(feature = "ai-enhanced")]
+    match_cache: Arc<DashMap<String, Option<NodeId>>>,
+    #[cfg(feature = "ai-enhanced")]
+    match_cache_hits: AtomicUsize,
+    #[cfg(feature = "ai-enhanced")]
+    match_cache_misses: AtomicUsize,
+    failed_batches: Arc<AtomicUsize>,
 }
 
 enum SurrealWriteJob {
@@ -252,96 +261,92 @@ struct SurrealWriterHandle {
 }
 
 impl SurrealWriterHandle {
-    fn new(pool: Vec<Arc<TokioMutex<SurrealDbStorage>>>) -> Self {
-        let (tx, mut rx) = mpsc::channel(8);
+    fn new(pool: Vec<Arc<TokioMutex<SurrealDbStorage>>>) -> (Self, Arc<AtomicUsize>) {
+        let (tx, mut rx) = mpsc::channel(64);
         let pool_arc = Arc::new(pool);
+        let failed_batches = Arc::new(AtomicUsize::new(0));
+        let failed_batches_internal = failed_batches.clone();
         let join = tokio::spawn(async move {
             let mut last_error: Option<anyhow::Error> = None;
             let mut rr: usize = 0;
+
+            // Helper for managing database commit retries with exponential backoff
+            let execute_with_retry = |storage: Arc<TokioMutex<SurrealDbStorage>>, job: SurrealWriteJob| async move {
+                let mut attempts = 0;
+                let max_attempts = 5;
+                let mut backoff = Duration::from_secs(2);
+
+                loop {
+                    let storage_clone = storage.clone();
+                    let result = match &job {
+                        SurrealWriteJob::Nodes(nodes) => {
+                            let mut guard = storage_clone.lock().await;
+                            guard.upsert_nodes_batch(nodes).await
+                        }
+                        SurrealWriteJob::Edges(edges) => {
+                            let mut guard = storage_clone.lock().await;
+                            guard.upsert_edges_batch(edges).await
+                        }
+                        SurrealWriteJob::NodeEmbeddings(records) => {
+                            let guard = storage_clone.lock().await;
+                            guard.update_node_embeddings_batch(records).await
+                        }
+                        SurrealWriteJob::SymbolEmbeddings(records) => {
+                            let guard = storage_clone.lock().await;
+                            guard.upsert_symbol_embeddings_batch(records).await
+                        }
+                        SurrealWriteJob::ChunkEmbeddings(records) => {
+                            let guard = storage_clone.lock().await;
+                            guard.upsert_chunk_embeddings_resilient(records).await
+                        }
+                        SurrealWriteJob::FileMetadata(records) => {
+                            let guard = storage_clone.lock().await;
+                            guard.upsert_file_metadata_batch(records).await
+                        }
+                        SurrealWriteJob::ProjectMetadata(record) => {
+                            let guard = storage_clone.lock().await;
+                            guard.upsert_project_metadata(record.clone()).await
+                        }
+                        _ => Ok(()), // Non-retryable or non-data jobs
+                    };
+
+                    match result {
+                        Ok(_) => return Ok(()),
+                        Err(e) if attempts < max_attempts => {
+                            let err_str = e.to_string();
+                            // Detect connection/DB issues that deserve a retry
+                            if err_str.contains("connection reset") || 
+                               err_str.contains("IO error") || 
+                               err_str.contains("Database error") ||
+                               err_str.contains("broken pipe") 
+                            {
+                                attempts += 1;
+                                warn!(
+                                    "⚠️ DB Job failed (attempt {}/{}): {}. Retrying in {:?}...",
+                                    attempts, max_attempts, err_str, backoff
+                                );
+                                tokio::time::sleep(backoff).await;
+                                backoff *= 2;
+                                continue;
+                            }
+                            return Err(anyhow!(e.to_string()));
+                        }
+                        Err(e) => return Err(anyhow!(e.to_string())),
+                    }
+                }
+            };
+
             while let Some(job) = rx.recv().await {
                 let pool_len = pool_arc.len().max(1);
                 let storage = pool_arc[rr % pool_len].clone();
                 rr = rr.wrapping_add(1);
                 match job {
-                    SurrealWriteJob::Nodes(nodes) => {
-                        if nodes.is_empty() {
-                            continue;
-                        }
-                        if let Err(err) = {
-                            let mut guard = storage.lock().await;
-                            guard.upsert_nodes_batch(&nodes).await
-                        } {
-                            error!("Surreal node batch failed: {}", err);
-                            last_error = Some(anyhow!(err.to_string()));
-                        }
+                    SurrealWriteJob::Flush(resp) => {
+                        let _ = resp.send(Self::current_error(&last_error));
                     }
-                    SurrealWriteJob::Edges(edges) => {
-                        if edges.is_empty() {
-                            continue;
-                        }
-                        if let Err(err) = {
-                            let mut guard = storage.lock().await;
-                            guard.upsert_edges_batch(&edges).await
-                        } {
-                            error!("Surreal edge batch failed: {}", err);
-                            last_error = Some(anyhow!(err.to_string()));
-                        }
-                    }
-                    SurrealWriteJob::NodeEmbeddings(records) => {
-                        if records.is_empty() {
-                            continue;
-                        }
-                        if let Err(err) = {
-                            let guard = storage.lock().await;
-                            guard.update_node_embeddings_batch(&records).await
-                        } {
-                            error!("Surreal node embedding batch failed: {}", err);
-                            last_error = Some(anyhow!(err.to_string()));
-                        }
-                    }
-                    SurrealWriteJob::SymbolEmbeddings(records) => {
-                        if records.is_empty() {
-                            continue;
-                        }
-                        if let Err(err) = {
-                            let guard = storage.lock().await;
-                            guard.upsert_symbol_embeddings_batch(&records).await
-                        } {
-                            error!("Surreal symbol embedding batch failed: {}", err);
-                            last_error = Some(anyhow!(err.to_string()));
-                        }
-                    }
-                    SurrealWriteJob::ChunkEmbeddings(records) => {
-                        if records.is_empty() {
-                            continue;
-                        }
-                        let batch_size = records.len();
-                        if let Err(err) = {
-                            let guard = storage.lock().await;
-                            guard.upsert_chunk_embeddings_resilient(&records).await
-                        } {
-                            error!(
-                                "🧩 Surreal chunk embedding batch failed ({} records): {}",
-                                batch_size, err
-                            );
-                            if last_error.is_none() {
-                                last_error = Some(anyhow!(err.to_string()));
-                            }
-                        } else {
-                            debug!("🧩 Surreal chunk batch persisted: {} records", batch_size);
-                        }
-                    }
-                    SurrealWriteJob::FileMetadata(records) => {
-                        if records.is_empty() {
-                            continue;
-                        }
-                        if let Err(err) = {
-                            let guard = storage.lock().await;
-                            guard.upsert_file_metadata_batch(&records).await
-                        } {
-                            error!("Surreal file metadata batch failed: {}", err);
-                            last_error = Some(anyhow!(err.to_string()));
-                        }
+                    SurrealWriteJob::Shutdown(resp) => {
+                        let _ = resp.send(Self::current_error(&last_error));
+                        break;
                     }
                     SurrealWriteJob::DeleteNodesByFile {
                         file_paths,
@@ -352,114 +357,106 @@ impl SurrealWriterHandle {
                         }
                         let guard = storage.lock().await;
                         let delete_nodes_query = "DELETE nodes WHERE project_id = $project_id AND file_path IN $file_paths RETURN BEFORE";
-                        let mut result = match guard
+                        match guard
                             .db()
                             .query(delete_nodes_query)
                             .bind(("project_id", project_id.clone()))
                             .bind(("file_paths", file_paths.clone()))
                             .await
                         {
-                            Ok(res) => res,
+                            Ok(mut result) => {
+                                let mut has_error = false;
+                                let deleted_nodes: Vec<HashMap<String, serde_json::Value>> =
+                                    result.take(0).unwrap_or_default();
+                                let node_ids: Vec<String> = deleted_nodes
+                                    .iter()
+                                    .filter_map(|n| {
+                                        n.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())
+                                    })
+                                    .collect();
+
+                                if !node_ids.is_empty() {
+                                    let delete_symbols = r#"
+                                        LET $node_ids = $ids;
+                                        DELETE symbol_embeddings WHERE
+                                            string::split(string::trim(node_id), ':')[1] IN $node_ids;
+                                    "#;
+                                    if let Err(e) = guard
+                                        .db()
+                                        .query(delete_symbols)
+                                        .bind(("ids", node_ids.clone()))
+                                        .await
+                                    {
+                                        error!("Failed to delete symbol_embeddings: {}", e);
+                                        last_error = Some(anyhow!(e.to_string()));
+                                        has_error = true;
+                                    }
+
+                                    let edge_query = r#"
+                                        LET $node_ids = $ids;
+                                        DELETE edges WHERE
+                                            string::split(string::trim(from), ':')[1] IN $node_ids OR
+                                            string::split(string::trim(to), ':')[1] IN $node_ids
+                                    "#;
+                                    if let Err(e) = guard
+                                        .db()
+                                        .query(edge_query)
+                                        .bind(("ids", node_ids.clone()))
+                                        .await
+                                    {
+                                        error!("Failed to delete edges: {}", e);
+                                        last_error = Some(anyhow!(e.to_string()));
+                                        has_error = true;
+                                    }
+
+                                    let chunks_query = r#"
+                                        LET $node_ids = $ids;
+                                        DELETE chunks WHERE
+                                            string::split(string::trim(<string>parent_node), ':')[1] IN $node_ids
+                                    "#;
+                                    if let Err(e) =
+                                        guard.db().query(chunks_query).bind(("ids", node_ids)).await
+                                    {
+                                        error!("Failed to delete chunks: {}", e);
+                                        last_error = Some(anyhow!(e.to_string()));
+                                        has_error = true;
+                                    }
+                                }
+
+                                if let Err(e) = guard
+                                    .delete_file_metadata_for_files(&project_id, &file_paths)
+                                    .await
+                                {
+                                    error!("Failed to delete file metadata: {}", e);
+                                    last_error = Some(anyhow!(e.to_string()));
+                                    has_error = true;
+                                }
+
+                                if !has_error {
+                                    last_error = None;
+                                }
+                            }
                             Err(e) => {
                                 error!("Failed to delete nodes for files {:?}: {}", file_paths, e);
                                 last_error = Some(anyhow!(e.to_string()));
-                                continue;
                             }
-                        };
-
-                        let deleted_nodes: Vec<HashMap<String, serde_json::Value>> =
-                            result.take(0).unwrap_or_default();
-                        let node_ids: Vec<String> = deleted_nodes
-                            .iter()
-                            .filter_map(|n| {
-                                n.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())
-                            })
-                            .collect();
-
-                        if !node_ids.is_empty() {
-                            let delete_symbols = r#"
-                        LET $node_ids = $ids;
-                        DELETE symbol_embeddings WHERE
-                            string::split(string::trim(node_id), ':')[1] IN $node_ids;
-                    "#;
-                            if let Err(e) = guard
-                                .db()
-                                .query(delete_symbols)
-                                .bind(("ids", node_ids.clone()))
-                                .await
-                            {
-                                error!(
-                                    "Failed to delete symbol_embeddings for files {:?}: {}",
-                                    file_paths, e
-                                );
-                                last_error = Some(anyhow!(e.to_string()));
-                            }
-                        }
-
-                        if !node_ids.is_empty() {
-                            let edge_query = r#"
-                        LET $node_ids = $ids;
-                        DELETE edges WHERE
-                            string::split(string::trim(from), ':')[1] IN $node_ids OR
-                            string::split(string::trim(to), ':')[1] IN $node_ids
-                    "#;
-                            if let Err(e) = guard
-                                .db()
-                                .query(edge_query)
-                                .bind(("ids", node_ids.clone()))
-                                .await
-                            {
-                                error!("Failed to delete edges for files {:?}: {}", file_paths, e);
-                                last_error = Some(anyhow!(e.to_string()));
-                            }
-
-                            // Delete chunks that reference the deleted nodes
-                            let chunks_query = r#"
-                        LET $node_ids = $ids;
-                        DELETE chunks WHERE
-                            string::split(string::trim(<string>parent_node), ':')[1] IN $node_ids
-                    "#;
-                            if let Err(e) =
-                                guard.db().query(chunks_query).bind(("ids", node_ids)).await
-                            {
-                                error!("Failed to delete chunks for files {:?}: {}", file_paths, e);
-                                last_error = Some(anyhow!(e.to_string()));
-                            }
-                        }
-
-                        if let Err(e) = guard
-                            .delete_file_metadata_for_files(&project_id, &file_paths)
-                            .await
-                        {
-                            error!(
-                                "Failed to delete file metadata for files {:?}: {}",
-                                file_paths, e
-                            );
-                            last_error = Some(anyhow!(e.to_string()));
                         }
                     }
-                    SurrealWriteJob::ProjectMetadata(record) => {
-                        let result = {
-                            let guard = storage.lock().await;
-                            guard.upsert_project_metadata(record).await
-                        };
-                        if let Err(err) = result {
-                            error!("Surreal project metadata write failed: {}", err);
-                            last_error = Some(anyhow!(err.to_string()));
+                    data_job => {
+                        if let Err(err) = execute_with_retry(storage, data_job).await {
+                            error!("DB data job failed after retries: {}", err);
+                            failed_batches_internal.fetch_add(1, Ordering::Relaxed);
+                            last_error = Some(err);
+                        } else {
+                            // Clear error on success to prevent 'stuck' error state for the whole project
+                            last_error = None;
                         }
-                    }
-                    SurrealWriteJob::Flush(resp) => {
-                        let _ = resp.send(Self::current_error(&last_error));
-                    }
-                    SurrealWriteJob::Shutdown(resp) => {
-                        let _ = resp.send(Self::current_error(&last_error));
-                        break;
                     }
                 }
             }
         });
 
-        Self { tx, join }
+        (Self { tx, join }, failed_batches)
     }
 
     fn current_error(error: &Option<anyhow::Error>) -> Result<()> {
@@ -688,7 +685,7 @@ impl ProjectIndexer {
         let parser = TreeSitterParser::new();
         let project_root = config.project_root.clone();
         let (surreal, surreal_pool) = Self::connect_surreal_from_env().await?;
-        let surreal_writer = SurrealWriterHandle::new(surreal_pool);
+        let (surreal_writer, failed_batches) = SurrealWriterHandle::new(surreal_pool);
         let project_id = std::env::var("CODEGRAPH_PROJECT_ID")
             .unwrap_or_else(|_| project_root.display().to_string());
         let organization_id = std::env::var("CODEGRAPH_ORGANIZATION_ID").ok();
@@ -854,6 +851,13 @@ impl ProjectIndexer {
             project_root,
             #[cfg(feature = "embeddings")]
             embedder,
+            #[cfg(feature = "ai-enhanced")]
+            match_cache: Arc::new(DashMap::new()),
+            #[cfg(feature = "ai-enhanced")]
+            match_cache_hits: AtomicUsize::new(0),
+            #[cfg(feature = "ai-enhanced")]
+            match_cache_misses: AtomicUsize::new(0),
+            failed_batches,
         })
     }
 
@@ -1033,7 +1037,6 @@ impl ProjectIndexer {
             Default::default()
         };
 
-        // STAGE 1: File Collection & Parsing
         let files = files_to_index;
         let total_files = files.len();
 
@@ -1497,7 +1500,8 @@ impl ProjectIndexer {
             );
         }
 
-        // STAGE 4: Persist nodes before embedding so SurrealDB reflects progress
+        // Commit core node data to the database before starting the heavy embedding phase.
+        // This ensures the graph structure is partially available if large-scale embedding fails.
         let store_nodes_pb = self.create_progress_bar(nodes.len() as u64, "📈 Storing nodes");
         let mut stats = IndexStats {
             files: pstats.parsed_files,
@@ -1986,6 +1990,9 @@ impl ProjectIndexer {
                                     &symbol_embeddings,
                                     &unresolved_embeddings,
                                     &node_degrees,
+                                    &self.match_cache,
+                                    &self.match_cache_hits,
+                                    &self.match_cache_misses,
                                 ) {
                                     chunk_stats.2 += 1; // AI match count
                                     chunk_resolved.push((
@@ -2046,6 +2053,17 @@ impl ProjectIndexer {
                 all_resolved_edges.extend(chunk_edges);
             }
 
+            info!(
+                "🚀 AI Resolver Efficiency: {:.1}% (Hits: {}, Misses: {}, Cache Size: {})",
+                if (self.match_cache_hits.load(Ordering::Relaxed) + self.match_cache_misses.load(Ordering::Relaxed)) > 0 {
+                    (self.match_cache_hits.load(Ordering::Relaxed) as f64 / 
+                    (self.match_cache_hits.load(Ordering::Relaxed) + self.match_cache_misses.load(Ordering::Relaxed)) as f64) * 100.0
+                } else { 0.0 },
+                self.match_cache_hits.load(Ordering::Relaxed),
+                self.match_cache_misses.load(Ordering::Relaxed),
+                self.match_cache.len()
+            );
+
             let mut stored_edges_local = 0usize;
             let mut resolution_rate_local = 0.0;
             let mut degree_map: std::collections::HashMap<NodeId, i32> =
@@ -2079,7 +2097,7 @@ impl ProjectIndexer {
                     warn!("⚠️ Failed to store resolved edges: {}", err);
                 }
 
-                let resolution_time = resolution_start.elapsed();
+                stats.resolution_phase_duration = resolution_start.elapsed();
                 resolution_rate_local = (stored_edges_local as f64 / edge_count as f64) * 100.0;
 
                 let edge_msg = format!(
@@ -2087,7 +2105,7 @@ impl ProjectIndexer {
                     stored_edges_local,
                     edge_count,
                     resolution_rate_local,
-                    resolution_time.as_secs_f64()
+                    stats.resolution_phase_duration.as_secs_f64()
                 );
                 self.finish_bar(edge_pb, edge_msg)?;
 
@@ -2120,7 +2138,7 @@ impl ProjectIndexer {
                 }
                 info!(
                     "   ⚡ M4 Max performance: {:.0} edges/s ({} cores utilized)",
-                    edge_count as f64 / resolution_time.as_secs_f64(),
+                    edge_count as f64 / stats.resolution_phase_duration.as_secs_f64(),
                     num_cpus::get()
                 );
                 info!(
@@ -2155,6 +2173,7 @@ impl ProjectIndexer {
         }
 
         // ELIMINATED: No separate edge processing phase needed - edges extracted during parsing!
+        self.flush_surreal_writer().await?;
         self.log_surreal_edge_count(stored_edges).await;
 
         // Persist project metadata summary into SurrealDB
@@ -2190,8 +2209,9 @@ impl ProjectIndexer {
         };
 
         let total_elapsed = start.elapsed().as_secs_f64();
+        let integrity = if stats.failed_batches == 0 { "SOLID ✅" } else { "LEAKY ⚠️" };
 
-        info!("🎉 INDEXING COMPLETE");
+        info!("🎉 INDEXING COMPLETE | Status: {}", integrity);
         info!(
             "📂 Files {} ({} skipped) | Lines {} | Time {:.1}s",
             pstats.parsed_files, stats.skipped, stats.lines, total_elapsed
@@ -2204,6 +2224,33 @@ impl ProjectIndexer {
             avg_edges_per_file,
             resolution_rate
         );
+
+        #[cfg(feature = "ai-enhanced")]
+        {
+            let hits = self.match_cache_hits.load(Ordering::Relaxed);
+            let misses = self.match_cache_misses.load(Ordering::Relaxed);
+            let phase_time = stats.resolution_phase_duration.as_secs_f64();
+            // Estimate time saved by assuming each cache hit would have taken as long as a cache miss
+            let saved_time = if misses > 0 { (phase_time / misses as f64) * hits as f64 } else { 0.0 };
+            let saved_time_str = if saved_time >= 3600.0 {
+                format!("{:.1}h", saved_time / 3600.0)
+            } else if saved_time >= 60.0 {
+                format!("{:.1}m", saved_time / 60.0)
+            } else {
+                format!("{:.1}s", saved_time)
+            };
+
+            info!(
+                "🚀 AI Cache: {} hits, {} misses | Saved Time: {} | Efficiency: {:.1}%",
+                hits, misses, saved_time_str,
+                if (hits + misses) > 0 { (hits as f64 / (hits + misses) as f64) * 100.0 } else { 0.0 }
+            );
+        }
+
+        if stats.failed_batches > 0 {
+            warn!("⚠️ DATA INTEGRITY: {} batches failed to persist after retries!", stats.failed_batches);
+        }
+
         info!(
             "🧠 Embeddings: chunks {} | dim {} | provider {} | per-node {:.1}",
             stats.embeddings, self.vector_dim, provider, avg_embeddings_per_node
@@ -2224,6 +2271,12 @@ impl ProjectIndexer {
         stats.resolved_edges = stored_edges;
         stats.unresolved_edges = total_edges_extracted.saturating_sub(stored_edges);
         stats.resolution_rate = resolution_rate;
+        stats.failed_batches = self.failed_batches.load(Ordering::Relaxed);
+        #[cfg(feature = "ai-enhanced")]
+        {
+            stats.match_cache_hits = self.match_cache_hits.load(Ordering::Relaxed);
+            stats.match_cache_misses = self.match_cache_misses.load(Ordering::Relaxed);
+        }
 
         self.shutdown_surreal_writer().await?;
 
@@ -2676,6 +2729,9 @@ impl ProjectIndexer {
         symbol_embeddings: &std::collections::HashMap<String, Vec<f32>>,
         unresolved_embeddings: &std::collections::HashMap<String, Vec<f32>>,
         node_degrees: &std::collections::HashMap<NodeId, i32>,
+        cache: &DashMap<String, Option<NodeId>>,
+        hits: &AtomicUsize,
+        misses: &AtomicUsize,
     ) -> Option<NodeId> {
         const STOP_SYMBOLS: &[&str] = &[
             "into",
@@ -2702,8 +2758,16 @@ impl ProjectIndexer {
             "str",
         ];
 
+        if let Some(cached) = cache.get(target_symbol) {
+            hits.fetch_add(1, Ordering::Relaxed);
+            return *cached;
+        }
+
+        misses.fetch_add(1, Ordering::Relaxed);
+
         let target_lower = target_symbol.to_lowercase();
         if STOP_SYMBOLS.contains(&target_lower.as_str()) {
+            cache.insert(target_symbol.to_string(), None);
             return None;
         }
 
@@ -2783,6 +2847,7 @@ impl ProjectIndexer {
                         confidence * 100.0
                     );
                 }
+                cache.insert(target_symbol.to_string(), Some(node_id));
                 return Some(node_id);
             }
         }
@@ -2872,9 +2937,11 @@ impl ProjectIndexer {
                     confidence * 100.0
                 );
             }
+            cache.insert(target_symbol.to_string(), Some(node_id));
             return Some(node_id);
         }
 
+        cache.insert(target_symbol.to_string(), None);
         None // No semantic match found
     }
 
@@ -3721,7 +3788,13 @@ impl ProjectIndexer {
         if edges.is_empty() {
             return Ok(());
         }
-        self.surreal_writer_handle()?.enqueue_edges(edges).await
+        // Batching edges into small chunks to avoid exceeding SurrealDB WebSocket payload limits.
+        // This ensures stability for large-scale graph updates.
+        let handle = self.surreal_writer_handle()?;
+        for chunk in edges.chunks(1000) {
+            handle.enqueue_edges(chunk.to_vec()).await?;
+        }
+        Ok(())
     }
 
     async fn enqueue_project_metadata_record(&self, record: ProjectMetadataRecord) -> Result<()> {
@@ -4052,13 +4125,15 @@ impl ProjectIndexer {
         &self,
         files: &Vec<(PathBuf, u64)>,
     ) -> std::collections::HashMap<String, String> {
-        let mut map = std::collections::HashMap::new();
-        for (p, _) in files {
-            if let Ok(content) = std::fs::read_to_string(p) {
-                map.insert(p.to_string_lossy().to_string(), content);
-            }
-        }
-        map
+        use rayon::prelude::*;
+        files
+            .par_iter()
+            .filter_map(|(p, _)| {
+                std::fs::read_to_string(p)
+                    .ok()
+                    .map(|content| (p.to_string_lossy().to_string(), content))
+            })
+            .collect()
     }
 
     /// Create enhanced progress bar with dual metrics for files and success rates
@@ -4649,6 +4724,10 @@ pub struct IndexStats {
     pub resolved_edges: usize,
     pub unresolved_edges: usize,
     pub resolution_rate: f64,
+    pub resolution_phase_duration: std::time::Duration,
+    pub failed_batches: usize,
+    pub match_cache_hits: usize,
+    pub match_cache_misses: usize,
     // Analyzer stats
     pub analyzers_enabled: bool,
     pub build_context_nodes: usize,
