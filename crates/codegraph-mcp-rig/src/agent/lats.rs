@@ -71,20 +71,21 @@ impl<M: CompletionModel + Send + Sync> LatsAgent<M> {
             documents: vec![],
             tools: vec![],
             temperature: Some(0.7), // Higher temp for diversity in generation
-            max_tokens: Some(1024),
+            max_tokens: Some(8192),
             additional_params: None,
             tool_choice: None,
         };
 
         let response = self.model.completion(req).await.map_err(|e| anyhow::anyhow!(e))?;
         
-        // Extract text from AssistantContent
-        // Simple debug format as fallback since we don't have direct access to internal enum
-        // In real impl we would match on variants
-        let text = format!("{:?}", response.choice);
-        // Clean up debug formatting if it wraps in "Text(...)"
-        let cleaned = text.trim_start_matches("Text(\"").trim_end_matches("\"").replace("\\n", "\n");
-        Ok(cleaned)
+        let mut extracted_text = String::new();
+        for content in response.choice {
+            if let rig::message::AssistantContent::Text(t) = content {
+                extracted_text.push_str(&t.text);
+            }
+        }
+        
+        Ok(extracted_text)
     }
 
     // --- MCTS Steps ---
